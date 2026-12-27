@@ -8,6 +8,14 @@ A small Windows app that does two things:
 > **Warning**
 > The resampling patches modify files in `System32`, which breaks their digital signature.
 > Anti-cheat software in online games may reject them. Use at your own risk.
+> Know how to [recover by hand](#recovery) before you enable a patch.
+
+This project is not affiliated with Microsoft. Modifying Windows system files may not be allowed by the Windows licence terms.
+It contains no Microsoft binaries: files are patched on your own machine.
+
+**Contents:** [Resampling](#resampling) · [Device Buffer](#device-buffer) · [Compatibility](#compatibility) ·
+[Measurements](#measurements) · [Build](#build) · [Antivirus warnings](#antivirus-warnings) ·
+[Recovery](#recovery) · [License](#license)
 
 ## Resampling
 
@@ -26,12 +34,28 @@ Each patch can be enabled and restored separately. Enabling or restoring needs a
   `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Audio`. This turns off the protected audio path,
   which some DRM content relies on. If the patched engine produces no stream, the app rolls it back.
 
-Developed and tested on Windows 11 (build 26300). Other builds may show the patches as unsupported.
-
 ## Device Buffer
 
 Locks every output device (and optionally recording devices) to a chosen period, for example 128, 256 or 480 frames.
 The supported range depends on the device driver. The lock lasts while the app is running, including in the tray.
+
+## Compatibility
+
+Developed on Windows 11 (build 26300), with these versions of the original files:
+
+| File | Version |
+|---|---|
+| `System32\audiodg.exe` | 10.0.26100.10248 |
+| `System32\dsound.dll` | 10.0.26100.9818 |
+| `SysWOW64\dsound.dll` | 10.0.26100.9818 |
+| `System32\XAudio2_9.dll` | 10.0.26100.9818 |
+
+The patches look for specific bytes. Other versions may be shown as unsupported, in which case nothing is changed.
+To see your version:
+
+```powershell
+(Get-Item $env:windir\System32\audiodg.exe).VersionInfo.FileVersionRaw
+```
 
 ## Measurements
 
@@ -68,6 +92,37 @@ cargo test --workspace
 Autostart, start in tray, close to tray and theme are on the settings page (gear icon).
 Settings are saved in `%APPDATA%\winarf.ini`. Autostart stores the path of the exe, so turn it on again if you move it.
 
+## Antivirus warnings
+
+The exe is not signed, and it changes system files, takes ownership of them and restarts the audio service.
+Microsoft Defender might flag it as a virus.
+
+## Recovery
+
+Use this if there is no sound, or a program stops working, and **Restore original** is not available.
+
+First try the Windows file checker in an administrator PowerShell, then restart the computer:
+
+```powershell
+sfc /scannow
+```
+
+If that does not help, put the `.orig` copy back by hand. Set `$f` to the affected file:
+
+```powershell
+$f = "$env:windir\System32\audiodg.exe"   # or System32\dsound.dll, SysWOW64\dsound.dll, System32\XAudio2_9.dll
+if (Test-Path "$f.orig") {
+    Stop-Service Audiosrv -Force
+    takeown /f $f /a
+    icacls $f /grant "*S-1-5-32-544:F"
+    Rename-Item $f "$(Split-Path $f -Leaf).broken"
+    Copy-Item "$f.orig" $f
+    Start-Service Audiosrv
+}
+```
+
+Restart the computer afterwards. The `.broken` file can then be deleted.
+
 ## Uninstall
 
 1. Use **Restore original** on every enabled patch.
@@ -83,3 +138,7 @@ Settings are saved in `%APPDATA%\winarf.ini`. Autostart stores the path of the e
 | `src/system.rs`, `src/service.rs` | Elevation, file permissions and audio service control |
 | `src/ui/` | The window (egui) |
 | `xasrc/` | The sinc resampler DLL used by the XAudio2 patch |
+
+## License
+
+[MIT](LICENSE) © 2026 Hangxuan Hu
