@@ -1,0 +1,4 @@
+# Link the C runtime statically: neither the app nor the resampler DLL, which
+# games load, needs the Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
