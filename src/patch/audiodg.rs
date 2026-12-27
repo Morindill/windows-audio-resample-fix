@@ -1,13 +1,15 @@
 //! Patches audiodg.exe, the Windows audio engine.
 
-use std::os::windows::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use windows::core::w;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
 
 use super::{find, State};
-use crate::system::{elevate, system_path};
+use crate::system::{self, elevate, system_path};
+use crate::service;
 
 pub struct Feature {
     pub key: &'static str,
@@ -71,62 +73,44 @@ pub fn request(key: &str, enable: bool) -> Result<bool, String> {
     elevate(&format!("--patch {key} {}", if enable { "on" } else { "off" }))
 }
 
-/// Swaps audiodg.exe with the audio service stopped; rolls back if no stream runs afterwards.
-const SWAP: &str = r"
-$ErrorActionPreference = 'Stop'
-$t = Join-Path $env:windir 'System32\audiodg.exe'
-$orig = $t + '.orig'; $prev = $t + '.prev'; $new = $t + '.new'
-$src = if ($env:WARF_FROM_ORIG -eq '1') { $orig } else { $new }
-$deps = @((Get-Service Audiosrv).DependentServices | Where-Object Status -eq 'Running')
-function Lock-Down($p) {
-    icacls $p /grant:r '*S-1-5-32-544:(RX)' | Out-Null
-    icacls $p /setowner 'NT SERVICE\TrustedInstaller' | Out-Null
-}
-function Stop-Audio {
-    Stop-Service Audiosrv -Force
-    Get-Process audiodg -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep 2
-}
-function Start-Audio {
-    Start-Service Audiosrv
-    $deps | ForEach-Object { Start-Service $_.Name }
-}
-$moved = $false
-try {
-    Stop-Audio
-    takeown /f $t /a | Out-Null
-    icacls $t /grant '*S-1-5-32-544:F' | Out-Null
-    if (Test-Path $prev) { Remove-Item $prev -Force }
-    Move-Item $t $prev
-    $moved = $true
-    Move-Item $src $t
-    Start-Audio
-    Start-Sleep 2
-    $probe = Start-Process $env:WARF_EXE -ArgumentList '--probe' -Wait -PassThru
-    if ($probe.ExitCode -ne 0) { throw 'no audio stream after the swap' }
-} catch {
-    [Console]::Error.WriteLine($_)
-    if ($moved) {
-        Stop-Audio
-        if (Test-Path $t) { Move-Item $t $src -Force }
-        Move-Item $prev $t
-        if ($env:WARF_WAS_ORIGINAL -eq '1') { Lock-Down $t }
+/// Puts `source` in place of audiodg.exe with the audio service stopped; rolls back if no
+/// stream runs afterwards.
+fn swap(source: &Path, was_original: bool) -> Result<(), String> {
+    let target = system_path("audiodg.exe");
+    let previous = system::with_suffix(&target, ".prev");
+    let audio = service::Audio::open().map_err(|e| format!("Cannot open the audio service: {e}"))?;
+    let mut moved = false;
+    let result = (|| -> Result<(), String> {
+        audio.stop().map_err(|e| format!("Cannot stop the audio service: {e}"))?;
+        system::take_ownership(&target).map_err(|e| format!("Cannot take ownership of audiodg.exe: {e}"))?;
+        let _ = std::fs::remove_file(&previous);
+        std::fs::rename(&target, &previous).map_err(|e| format!("Cannot move audiodg.exe: {e}"))?;
+        moved = true;
+        std::fs::rename(source, &target).map_err(|e| format!("Cannot replace audiodg.exe: {e}"))?;
+        audio.start().map_err(|e| format!("Cannot start the audio service: {e}"))?;
+        std::thread::sleep(Duration::from_secs(2));
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let probe = Command::new(exe).arg("--probe").status().map_err(|e| e.to_string())?;
+        if !probe.success() {
+            return Err("No audio stream after the swap".into());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        if moved {
+            let _ = audio.stop();
+            if target.exists() {
+                let _ = std::fs::rename(&target, source);
+            }
+            let _ = std::fs::rename(&previous, &target);
+            if was_original {
+                let _ = system::lock_down(&target);
+            }
+        }
+        let _ = audio.start();
     }
-    Start-Audio
-    exit 1
+    result
 }
-if ($env:WARF_WAS_ORIGINAL -eq '1') {
-    if (Test-Path $orig) { Remove-Item $orig -Force }
-    Move-Item $prev $orig
-} else {
-    Remove-Item $prev -Force
-}
-if ($env:WARF_NOW_ORIGINAL -eq '1') {
-    Lock-Down $t
-    if (Test-Path $orig) { Remove-Item $orig -Force }
-}
-if (Test-Path $new) { Remove-Item $new -Force }
-";
 
 /// The elevated half of `request`.
 pub fn run(key: &str, enable: bool) -> Result<(), String> {
@@ -144,21 +128,26 @@ pub fn run(key: &str, enable: bool) -> Result<(), String> {
         std::fs::write(system_path("audiodg.exe.new"), &next).map_err(|e| format!("Write failed: {e}"))?;
     }
 
-    let flag = |value: bool| if value { "1" } else { "0" };
-    let output = Command::new(system_path("WindowsPowerShell\\v1.0\\powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-Command", SWAP])
-        .env("WARF_EXE", std::env::current_exe().map_err(|e| e.to_string())?)
-        .env("WARF_FROM_ORIG", flag(from_orig))
-        .env("WARF_WAS_ORIGINAL", flag(pristine(&current)))
-        .env("WARF_NOW_ORIGINAL", flag(pristine(&next)))
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .output()
-        .map_err(|e| format!("Cannot start PowerShell: {e}"))?;
-    if output.status.success() {
-        Ok(())
+    let orig = system_path("audiodg.exe.orig");
+    let staged = system_path("audiodg.exe.new");
+    let was_original = pristine(&current);
+    swap(if from_orig { &orig } else { &staged }, was_original)
+        .map_err(|e| format!("The operation failed and was rolled back.\n{e}"))?;
+
+    let previous = system_path("audiodg.exe.prev");
+    if was_original {
+        let _ = std::fs::remove_file(&orig);
+        std::fs::rename(&previous, &orig).map_err(|e| format!("Cannot keep the backup: {e}"))?;
     } else {
-        Err(format!("The operation failed and was rolled back.\n{}", String::from_utf8_lossy(&output.stderr)))
+        let _ = std::fs::remove_file(&previous);
     }
+    if pristine(&next) {
+        // The file is already restored; failing to tighten its permissions does not undo that.
+        let _ = system::lock_down(&target);
+        let _ = std::fs::remove_file(&orig);
+    }
+    let _ = std::fs::remove_file(&staged);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 mod audio;
 mod config;
 mod patch;
+mod service;
 mod system;
 mod tray;
 mod ui;
